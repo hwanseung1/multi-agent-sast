@@ -40,6 +40,14 @@ def main(argv: list[str] | None = None) -> int:
     batches_parser = commands.add_parser("batches", help="plan three token-balanced high-risk batches")
     batches_parser.add_argument("--min-score", type=float, default=HIGH_RISK_THRESHOLD, help=f"high-risk minimum score (default: {HIGH_RISK_THRESHOLD})")
     batches_parser.add_argument("--json", type=Path, metavar="PATH", help="write the batch plan to a JSON file")
+    context_parser = commands.add_parser("context", help="build one hash-validated function context")
+    context_parser.add_argument("--target-root", required=True, type=Path, help="allowed source repository root")
+    context_parser.add_argument("--chunk-id", required=True, type=int, help="function chunk ID")
+    context_parser.add_argument("--show-source", action="store_true", help="print the function source")
+    agent_plan_parser = commands.add_parser("agent-plan", help="build a deterministic agent execution plan")
+    agent_plan_parser.add_argument("--target-root", required=True, type=Path, help="allowed source repository root")
+    agent_plan_parser.add_argument("--min-score", type=float, default=HIGH_RISK_THRESHOLD, help=f"high-risk minimum score (default: {HIGH_RISK_THRESHOLD})")
+    agent_plan_parser.add_argument("--json", type=Path, metavar="PATH", help="write the source-free plan to JSON")
     args = parser.parse_args(argv)
     db_path = args.db
 
@@ -85,6 +93,38 @@ def main(argv: list[str] | None = None) -> int:
                 json.dumps(plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
             )
             print(f"\n[BATCH] JSON: {output_path}")
+        return 0
+
+    if args.command == "context":
+        from src.context import ContextBuildError, build_context
+
+        path = _existing_database(db_path, "CONTEXT")
+        try:
+            with _readonly_connection(path) as connection:
+                context = build_context(connection, args.target_root, args.chunk_id)
+        except (ContextBuildError, OSError) as exc:
+            raise SystemExit(f"[CONTEXT] ERROR: {exc}") from exc
+        _print_context(context, args.show_source)
+        return 0
+
+    if args.command == "agent-plan":
+        from src.context import ContextBuildError
+        from src.routing import build_agent_plan
+
+        path = _existing_database(db_path, "AGENT PLAN")
+        try:
+            with _readonly_connection(path) as connection:
+                plan = build_agent_plan(connection, args.target_root, args.min_score)
+        except (ContextBuildError, OSError) as exc:
+            raise SystemExit(f"[AGENT PLAN] ERROR: {exc}") from exc
+        _print_agent_plan(plan)
+        if args.json:
+            output_path = args.json.expanduser().resolve()
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            output_path.write_text(
+                json.dumps(plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+            )
+            print(f"\n[AGENT PLAN] JSON: {output_path}")
         return 0
 
     init_db(db_path)
@@ -215,6 +255,54 @@ def _print_batches(plan: dict) -> None:
     print(f"max_tokens: {summary['max_batch_tokens']}")
     print(f"spread: {summary['token_spread']}")
     print(f"imbalance_ratio: {summary['token_imbalance_ratio']:.4f}")
+
+
+def _existing_database(db_path: str | None, label: str) -> Path:
+    path = Path(db_path).expanduser().resolve() if db_path else Path("storage/sast.db").resolve()
+    if not path.is_file():
+        raise SystemExit(f"[{label}] database not found: {path}")
+    return path
+
+
+def _readonly_connection(path: Path) -> sqlite3.Connection:
+    connection = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
+    connection.row_factory = sqlite3.Row
+    return connection
+
+
+def _print_context(context: dict, show_source: bool) -> None:
+    print("[CONTEXT]")
+    print(f"chunk_id: {context['chunk_id']}")
+    print(f"file: {context['file']}")
+    print(f"symbol: {context['symbol']}")
+    print(f"line_range: {context['start_line']}-{context['end_line']}")
+    print(f"candidate_ids: {', '.join(map(str, context['candidate_ids']))}")
+    print(f"categories: {', '.join(context['categories'])}")
+    print(f"max_risk_score: {context['max_risk_score']:g}")
+    print(f"signals: {len(context['signals'])}")
+    for signal in context["signals"]:
+        print(
+            f"  {signal['tool']} {signal['rule_id'] or '-'} "
+            f"{signal['category'] or '-'} line={signal['line'] or '-'} "
+            f"severity={signal['severity'] or '-'} {signal['message'] or ''}"
+        )
+    print(f"estimated_source_tokens: {context['source_token_estimate']}")
+    print(f"code_hash: {context['code_hash']}")
+    print("hash_validation: valid (stale=false)")
+    if show_source:
+        print("\n[SOURCE]")
+        print(context["source"])
+
+
+def _print_agent_plan(plan: dict) -> None:
+    summary = plan["summary"]
+    print("[AGENT PLAN]")
+    print(f"batches: {summary['batches']}")
+    print(f"contexts: {summary['contexts']}")
+    print(f"jobs: {summary['jobs']}")
+    print(f"unrouted: {summary['unrouted']}")
+    for category, count in summary["category_jobs"].items():
+        print(f"{category} jobs: {count}")
 
 
 if __name__ == "__main__":

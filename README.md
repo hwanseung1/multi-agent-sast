@@ -4,7 +4,7 @@
 
 전체 소스코드를 LLM에 직접 전달하는 방식 대신, 기존 정적 분석 도구와 함수 단위 코드 분할을 이용해 분석 후보를 먼저 축소하고, 이후 고우선순위 후보만 전문 LLM Agent가 분석하도록 하는 구조를 목표로 합니다.
 
-현재 버전은 **정적 후보 생성 및 우선순위화 Baseline과 3-Batch Planner**까지 구현되어 있습니다.
+현재 버전은 **정적 후보 생성, 3-Batch Planner, Candidate Context Builder, 결정적 Agent Router와 Agent Execution Plan**까지 구현되어 있습니다. 실제 LLM Agent는 아직 실행하지 않습니다.
 
 ---
 
@@ -61,6 +61,15 @@ Risk Ranking
     ↓
 High-risk Candidates
 
+    ↓
+Repository / Token Metrics
+    ↓
+Risk-aware + Token-balanced 3-Batch Planner
+    ↓
+Candidate Context Builder
+    ↓
+Deterministic Agent Router + Agent Execution Plan
+
 ──────────────────────────
 현재 구현 범위
 ──────────────────────────
@@ -84,7 +93,7 @@ Agent       Agent          Agent
 ──────────────────────────
 ```
 
-현재는 **High-risk Candidate 생성과 3-Batch 구성까지 구현**되어 있으며 Multi-Agent 및 Validator 계층은 이후 추가할 예정입니다.
+현재는 Agent가 사용할 최소 Context와 실행 Job의 계획까지만 구현되어 있으며 실제 Multi-Agent 실행과 Validator 계층은 이후 추가할 예정입니다.
 
 ---
 
@@ -542,7 +551,75 @@ JSON은 최상위 `summary`, `batches`, `items`를 제공하며 DB에는 Batch �
 
 ---
 
-## 14. 테스트
+## 14. Candidate Context와 Agent Execution Plan
+
+### Minimal Context 원칙
+
+Context Builder는 Agent 실행 직전에 DB의 `file`, `start_line`, `end_line` Metadata를 사용해 원본 Repository에서 해당 Function Chunk만 읽습니다. 전체 파일이나 Repository, caller/callee, header/include, macro, 관련 없는 함수는 기본 Context에 넣지 않습니다. 긴 입력과 중복을 줄이고 Candidate 판단에 필요한 범위를 명확히 제한하기 위한 설계입니다. caller/callee/header/macro는 향후 **on-demand Context Expansion**으로 필요한 경우에만 추가할 계획입니다.
+
+Context Packet은 `chunk_id`, 파일·심볼·라인 범위, `candidate_ids`, `categories`, 최대 Risk, 예상 Source Token, `code_hash`, Static Signals와 Function Source를 포함합니다. Signal에는 가능한 범위에서 도구, Rule, Category, Line, Severity, Message가 붙습니다.
+
+Source는 DB나 기본 Agent Plan JSON에 저장하지 않습니다. 라인 정책은 인덱서와 동일한 1-based inclusive이며, 읽은 Function bytes의 SHA-256이 `chunks.code_hash`와 다르면 `source changed after indexing; re-index required` 오류로 중단합니다. 따라서 오래된 Candidate Metadata로 변경된 Source를 분석하지 않습니다.
+
+`target_root`는 필수입니다. DB 파일 경로와 symlink의 최종 경로를 resolve한 뒤 이 Root 내부인지 검사하므로 Root 밖의 임의 파일은 읽을 수 없습니다.
+
+### Context와 Agent Job
+
+Context는 Unique Chunk당 하나만 만들며 같은 함수의 여러 Category Candidate가 공유합니다. Agent Job에는 Source를 복제하지 않고 `context_ref`로 Chunk Context를 참조합니다. Job은 `job_id`, `batch_id`, `agent_type`, `candidate_id`, `chunk_id`, `context_ref`, `risk_score`, `category`를 가집니다. 기존 3-Batch Planner가 정한 Chunk의 `batch_id`를 그대로 보존하므로 한 Chunk의 모든 Job은 같은 Batch에 속합니다.
+
+Router Mapping은 한 곳에서 결정적으로 관리합니다.
+
+| Candidate Category | Agent Type |
+|---|---|
+| `memory` | `memory` |
+| `dataflow` | `dataflow` |
+| `integer_logic` | `integer_logic` |
+
+알 수 없는 Category는 임의 Agent에 배정하지 않고 `unrouted`로 분리합니다. Router는 LLM을 사용하지 않습니다.
+
+### Context CLI
+
+기본 출력에는 Source가 없으며 `--show-source`를 명시한 경우에만 Function Source를 표시합니다.
+
+```bash
+python pipeline.py \
+  --db storage/userland-host-dryrun.db \
+  context \
+  --target-root target/userland \
+  --chunk-id <ID>
+
+python pipeline.py \
+  --db storage/userland-host-dryrun.db \
+  context \
+  --target-root target/userland \
+  --chunk-id <ID> \
+  --show-source
+```
+
+### Agent Plan CLI
+
+Agent Plan은 3-Batch, Source 없는 Context Metadata, Agent Job과 `unrouted` 항목을 묶습니다. 실행 결과를 DB에 쓰지 않으며 `agent_runs`와 `findings`도 변경하지 않습니다.
+
+```bash
+python pipeline.py \
+  --db storage/userland-host-dryrun.db \
+  agent-plan \
+  --target-root target/userland \
+  --min-score 7
+
+python pipeline.py \
+  --db storage/userland-host-dryrun.db \
+  agent-plan \
+  --target-root target/userland \
+  --min-score 7 \
+  --json output/agent-plan.json
+```
+
+이 단계는 Specialist Agent를 실제 호출하지 않으며 실행 가능한 입력 구조만 준비합니다.
+
+---
+
+## 15. 테스트
 
 ```bash
 python -m pytest -q
@@ -564,7 +641,7 @@ python -m pytest -q
 
 ---
 
-## 15. 프로젝트 구조
+## 16. 프로젝트 구조
 
 ```text
 .
@@ -593,6 +670,10 @@ python -m pytest -q
 │   │
 │   └── batching/
 │       └── planner.py
+│   ├── context/
+│   │   └── builder.py
+│   └── routing/
+│       └── router.py
 │
 ├── tests/
 │   └── fixtures/
@@ -603,12 +684,11 @@ python -m pytest -q
 
 ---
 
-## 16. 향후 개발 계획
+## 17. 향후 개발 계획
 
 다음 기능을 순차적으로 추가할 예정입니다.
 
-- Candidate Context Builder
-- Agent Router
+- on-demand Context Expansion
 - Memory Safety Agent
 - Dataflow Agent
 - Integer / Logic Agent
