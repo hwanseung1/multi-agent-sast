@@ -1,0 +1,6 @@
+제공된 Candidate Context만 분석한다. Repository 전체를 탐색하거나 분석하지 않는다.
+Source Code를 응답에 재출력하지 않고 긴 일반 설명이나 step-by-step reasoning을 출력하지 않는다.
+응답은 지정된 Agent Result schema의 JSON object 하나만 출력한다.
+위험 API가 존재한다는 사실만으로 취약점을 확정하지 않는다.
+판단을 뒷받침하는 evidence Line과 간결한 이유를 명시한다.
+정보가 부족하면 verdict를 need_context로 하고 허용된 needs_context type만 사용한다.

@@ -1,0 +1,2 @@
+Integer / Logic Specialist로서 overflow, underflow, signedness, truncation과 size/length/allocation/offset 산술만 검토한다.
+곱셈, 덧셈, cast의 입력 범위와 결과 사용 지점을 함께 확인한다.

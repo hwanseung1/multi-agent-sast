@@ -16,7 +16,7 @@ TABLES = ("files", "symbols", "chunks", "signals", "candidates", "agent_runs", "
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="BoB SAST Phase 1B candidate pipeline")
+    parser = argparse.ArgumentParser(description="SAST candidate and specialist agent pipeline")
     parser.add_argument(
         "--db", default=None,
         help="SQLite database path (default: storage/sast.db)",
@@ -48,6 +48,12 @@ def main(argv: list[str] | None = None) -> int:
     agent_plan_parser.add_argument("--target-root", required=True, type=Path, help="allowed source repository root")
     agent_plan_parser.add_argument("--min-score", type=float, default=HIGH_RISK_THRESHOLD, help=f"high-risk minimum score (default: {HIGH_RISK_THRESHOLD})")
     agent_plan_parser.add_argument("--json", type=Path, metavar="PATH", help="write the source-free plan to JSON")
+    agent_run_parser = commands.add_parser("agent-run", help="run specialist agents with a selected backend")
+    agent_run_parser.add_argument("--target-root", required=True, type=Path, help="allowed source repository root")
+    agent_run_parser.add_argument("--min-score", type=float, default=HIGH_RISK_THRESHOLD, help=f"high-risk minimum score (default: {HIGH_RISK_THRESHOLD})")
+    agent_run_parser.add_argument("--backend", choices=("mock",), default="mock", help="LLM backend (currently mock only)")
+    agent_run_parser.add_argument("--batch", type=int, choices=(1, 2, 3), help="run one batch instead of all three")
+    agent_run_parser.add_argument("--json", type=Path, metavar="PATH", help="write source-free results to JSON")
     args = parser.parse_args(argv)
     db_path = args.db
 
@@ -125,6 +131,29 @@ def main(argv: list[str] | None = None) -> int:
                 json.dumps(plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
             )
             print(f"\n[AGENT PLAN] JSON: {output_path}")
+        return 0
+
+    if args.command == "agent-run":
+        from src.agents import run_agent_plan
+        from src.backends import MockBackend
+        from src.context import ContextBuildError
+
+        path = _existing_database(db_path, "AGENT")
+        try:
+            with get_connection(path) as connection:
+                report = run_agent_plan(
+                    connection, args.target_root, MockBackend(), args.min_score, args.batch
+                )
+        except (ContextBuildError, OSError, ValueError) as exc:
+            raise SystemExit(f"[AGENT] ERROR: {exc}") from exc
+        _print_agent_run(report)
+        if args.json:
+            output_path = args.json.expanduser().resolve()
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            output_path.write_text(
+                json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+            )
+            print(f"\n[AGENT] JSON: {output_path}")
         return 0
 
     init_db(db_path)
@@ -303,6 +332,28 @@ def _print_agent_plan(plan: dict) -> None:
     print(f"unrouted: {summary['unrouted']}")
     for category, count in summary["category_jobs"].items():
         print(f"{category} jobs: {count}")
+
+
+def _print_agent_run(report: dict) -> None:
+    summary = report["summary"]
+    print(f"[AGENT] Backend: {summary['backend']}")
+    for batch in report["batch_results"]:
+        print(f"\nBatch {batch['batch_id']}")
+        print(f"jobs: {batch['jobs']}")
+        for agent_type, count in batch["agent_jobs"].items():
+            print(f"{agent_type}: {count}")
+    print("\n[AGENT] Summary")
+    print(f"batches: {summary['batches']}")
+    print(f"contexts: {summary['contexts']}")
+    print(f"jobs: {summary['jobs']}")
+    for agent_type, count in summary["agent_jobs"].items():
+        print(f"{agent_type} jobs: {count}")
+    for verdict, count in summary["verdicts"].items():
+        print(f"{verdict}: {count}")
+    print(f"mock_results: {summary['mock_results']}")
+    print(f"input_tokens: {summary['input_tokens']}")
+    print(f"output_tokens: {summary['output_tokens']}")
+    print(f"estimated_input_tokens: {summary['estimated_input_tokens']}")
 
 
 if __name__ == "__main__":

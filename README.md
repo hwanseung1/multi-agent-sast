@@ -4,7 +4,7 @@
 
 전체 소스코드를 LLM에 직접 전달하는 방식 대신, 기존 정적 분석 도구와 함수 단위 코드 분할을 이용해 분석 후보를 먼저 축소하고, 이후 고우선순위 후보만 전문 LLM Agent가 분석하도록 하는 구조를 목표로 합니다.
 
-현재 버전은 **정적 후보 생성, 3-Batch Planner, Candidate Context Builder, 결정적 Agent Router와 Agent Execution Plan**까지 구현되어 있습니다. 실제 LLM Agent는 아직 실행하지 않습니다.
+현재 버전은 **정적 후보 생성부터 3-Batch 계획, 최소 Context 구성, 결정적 Router, 세 Specialist Agent와 Mock Backend 실행**까지 구현되어 있습니다. 실제 외부 LLM은 호출하지 않습니다.
 
 ---
 
@@ -69,31 +69,26 @@ Risk-aware + Token-balanced 3-Batch Planner
 Candidate Context Builder
     ↓
 Deterministic Agent Router + Agent Execution Plan
+    ↓
+Specialist Agent
+    ↓
+Backend Interface → Mock Backend
+    ↓
+Structured Agent Result → agent_runs
 
 ──────────────────────────
-현재 구현 범위
+향후 구현 범위
 ──────────────────────────
 
     ↓
-Agent Router
+Codex CLI / OpenAI API Backend
     ↓
-┌────────────┬────────────┬───────────────┐
-│            │            │
-Memory     Dataflow    Integer/Logic
-Agent       Agent          Agent
-│            │            │
-└────────────┴─────┬──────┘
-                   ↓
-               Validator
-                   ↓
-                 Finding
-
-──────────────────────────
-향후 확장 범위
-──────────────────────────
+Validator
+    ↓
+Finding
 ```
 
-현재는 Agent가 사용할 최소 Context와 실행 Job의 계획까지만 구현되어 있으며 실제 Multi-Agent 실행과 Validator 계층은 이후 추가할 예정입니다.
+현재는 Mock Backend를 이용한 Specialist Agent 실행까지 구현되어 있습니다. Validator, Context Expansion, Cache와 실제 LLM Backend는 이후 추가할 예정입니다.
 
 ---
 
@@ -315,6 +310,36 @@ findings
 ```
 
 분석 대상 Source Code 본문은 DB에 저장하지 않습니다.
+
+### Specialist Agent 실행
+
+결정적 Router는 Candidate category를 정확히 세 역할로 연결합니다.
+
+- `memory`: buffer bounds, allocation, ownership, lifetime과 Memory Safety 검토
+- `dataflow`: 외부 입력의 변환·정제와 command/file/path sink 도달 여부 검토
+- `integer_logic`: 정수 범위, signedness, truncation과 size·offset 산술 검토
+
+역할과 판단 기준은 `skills/memory.md`, `skills/dataflow.md`, `skills/integer_logic.md`에 한글 중심으로 기록되어 있습니다. 실행 Prompt는 `prompts/common.txt`의 공통 제약과 Agent별 Prompt를 결합합니다. Candidate metadata, static signals, 해당 함수 source만 전달하며 다른 Chunk나 저장소 전체 내용은 포함하지 않습니다.
+
+Agent와 Backend는 분리되어 있습니다. 현재 `mock` Backend만 제공하며 외부 LLM, API 또는 CLI를 호출하지 않습니다. Mock 결과는 항상 `backend: mock`, `is_mock: true`로 표시되는 결정적 합성 결과이므로 실제 취약점 분석 결과가 아닙니다. 실제 LLM Backend는 다음 단계에서 같은 인터페이스에 연결합니다.
+
+구조화 결과의 필드는 `job_id`, `candidate_id`, `chunk_id`, `agent_type`, `verdict`, `vulnerability_class`, `cwe`, `confidence`, `evidence`, `needs_context`입니다. `verdict`는 `likely`, `unlikely`, `need_context`만 허용하며, 부족한 정보는 `caller`, `callee`, `type`, `macro`, `lines` 중 하나로 요청합니다. 현재 Context Expansion은 수행하지 않습니다. 내부 Python 검증을 통과한 결과만 `agent_runs`에 저장하고 Validator가 없으므로 `findings`에는 저장하지 않습니다.
+
+세 Batch 전체 Mock 실행:
+
+```bash
+python pipeline.py \
+  --db storage/userland-host-dryrun.db \
+  agent-run \
+  --target-root target/userland \
+  --min-score 7 \
+  --backend mock \
+  --json output/mock-agent-results.json
+```
+
+`--batch 1`처럼 하나의 Batch만 선택할 수도 있습니다. 결과 JSON은 `summary`, `batch_results`, `agent_results`를 포함하지만 Source Code 본문은 포함하지 않습니다. Mock 실행의 `input_tokens`와 `output_tokens`는 실제 사용량으로 오해되지 않도록 0이며 함수별 기존 추정치는 Summary의 `estimated_input_tokens`로 별도 표시됩니다.
+
+동일한 candidate, agent type, backend, prompt version, source hash 조합은 기존 `agent_runs` 행을 갱신합니다. 이 최소 멱등 정책은 행의 무제한 증가를 막기 위한 것이며, 범용 Cache는 이후 단계에서 구현합니다.
 
 ---
 
