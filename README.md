@@ -1,98 +1,558 @@
-# BoB Multi-Agent SAST — Phase 1C 준비
+# Multi-Agent SAST for Legacy C/C++
 
-대규모 레거시 C/C++ 저장소를 단계적으로 분석하기 위한 SAST 프로젝트다. 현재 구현 범위는 다음과 같다.
+대규모 레거시 C/C++ 저장소를 효율적으로 탐색하기 위한 정적 분석(SAST) 프로젝트입니다.
 
-`Repository → Ctags + Tree-sitter → SQLite chunks → ripgrep + Semgrep → signals → Candidate Builder → candidates → Risk Ranking → High-risk Candidates`
+전체 소스코드를 LLM에 직접 전달하는 방식 대신, 기존 정적 분석 도구와 함수 단위 코드 분할을 이용해 분석 후보를 먼저 축소하고, 이후 고우선순위 후보만 전문 LLM Agent가 분석하도록 하는 구조를 목표로 합니다.
 
-Agent Router, Memory/Dataflow/Integer-Logic Agent, Validator, LLM 호출, Batch Planner 및 추가 정적 분석기는 아직 구현하지 않는다.
+현재 버전은 **정적 후보 생성 및 우선순위화 Baseline**까지 구현되어 있습니다.
 
-## 역할과 데이터 의미
+---
 
-ripgrep은 위험 API와 단순 크기 연산을 빠르게 찾는 저비용 signal generator다. Semgrep은 [프로젝트 로컬 규칙](rules/c_security.yml)만 사용해 구조적 signal을 만든다. 어느 도구의 결과도 취약점 확정이 아니다.
+## 1. 프로젝트 목표
 
-`signals`는 추가 분석이 필요한 정적 단서이고, `findings`는 향후 Validator를 거친 확정 결과다. Phase 1B는 `findings`를 작성하지 않는다. Candidate Builder는 signal을 `(chunk_id, category)`로 묶으므로 같은 함수의 ripgrep/Semgrep memory 신호는 한 candidate가 되고, 같은 함수라도 category가 다르면 별도 candidate가 된다. 반복 실행은 DB 유일성 제약과 `INSERT OR IGNORE`로 중복되지 않는다.
+대규모 레거시 저장소를 LLM 기반으로 분석할 경우 다음과 같은 문제가 발생할 수 있습니다.
 
-`risk_score`는 CVSS나 확정 취약점 severity가 아니라 **향후 LLM 분석 순서를 위한 Candidate Priority Score**다. 기본 high-risk 기준은 `7`이며 [ranker.py](src/candidate/ranker.py)의 상수로 조정할 수 있다.
+- 전체 코드 입력에 따른 과도한 토큰 사용
+- 긴 Context로 인한 분석 품질 저하
+- 동일하거나 중요하지 않은 코드의 반복 분석
+- 대규모 저장소 탐색 비용 증가
 
-## 점수 규칙
+이를 줄이기 위해 다음 전략을 사용합니다.
 
-- Semgrep 존재: +3, ripgrep 존재: +1
-- 두 도구가 같은 candidate를 탐지: +2
-- system/popen/exec 계열: +4
-- strcpy/sprintf/vsprintf: +3
-- memcpy/memmove: +2
-- integer/size arithmetic: +2
+1. 함수 단위 Semantic Chunking
+2. 기존 정적 분석 도구를 이용한 사전 필터링
+3. Candidate 단위 중복 제거
+4. 위험도 기반 분석 우선순위 부여
+5. 고우선순위 Candidate만 LLM 분석 대상으로 선택
+6. 이후 전문 역할을 가진 Multi-Agent 분석으로 확장
 
-도구 기본점은 candidate별로 한 번, 위험 construct 가산점도 두 도구가 같은 construct를 보고한 경우 한 번만 계산한다.
+---
 
-## 설치와 사용
+## 2. 분석 대상
 
-Universal Ctags(JSON 지원), ripgrep, Python 3가 필요하다. Semgrep은 선택 사항이며 없으면 WARN 후 ripgrep 결과로 계속한다. Python 의존성은 가상환경에 설치한다.
+주요 검증 대상은 Raspberry Pi의 레거시 Userland 저장소입니다.
+
+- Target Repository: `raspberrypi/userland`
+- Language: C / C++
+- 분석 파일 범위:
+  - `.c`
+  - `.cc`
+  - `.cpp`
+  - `.cxx`
+
+분석 대상 저장소는 프로젝트 Git에 포함하지 않으며 로컬의 `target/` 디렉터리에 별도로 배치합니다.
+
+---
+
+## 3. 현재 Architecture
+
+```text
+Repository
+    ↓
+Ctags + Tree-sitter
+    ↓
+SQLite
+    ↓
+ripgrep + Semgrep
+    ↓
+Candidate Builder
+    ↓
+Risk Ranking
+    ↓
+High-risk Candidates
+
+──────────────────────────
+현재 구현 범위
+──────────────────────────
+
+    ↓
+Agent Router
+    ↓
+┌────────────┬────────────┬───────────────┐
+│            │            │
+Memory     Dataflow    Integer/Logic
+Agent       Agent          Agent
+│            │            │
+└────────────┴─────┬──────┘
+                   ↓
+               Validator
+                   ↓
+                 Finding
+
+──────────────────────────
+향후 확장 범위
+──────────────────────────
+```
+
+현재는 **High-risk Candidate 생성까지 구현**되어 있으며 Multi-Agent 및 Validator 계층은 이후 추가할 예정입니다.
+
+---
+
+## 4. 주요 구성 요소
+
+### Ctags
+
+대규모 저장소의 Symbol 위치를 빠르게 인덱싱합니다.
+
+주요 저장 정보:
+
+- 파일
+- Symbol name
+- Symbol type
+- Scope
+- 시작/종료 Line
+
+취약점 분석 용도가 아니라 **Repository 탐색용 Symbol Index** 역할을 수행합니다.
+
+### Tree-sitter
+
+C/C++ 소스를 AST 기반으로 분석하여 고정 길이가 아닌 **함수 단위 Semantic Chunk**를 생성합니다.
+
+각 Chunk에는 다음 Metadata가 저장됩니다.
+
+- File
+- Symbol
+- Start / End Line
+- SHA-256 Code Hash
+- Token Estimate
+
+소스코드 본문 자체는 SQLite에 저장하지 않습니다.
+
+### ripgrep
+
+위험 API 및 단순 위험 패턴을 빠르게 탐색하는 저비용 Signal Generator입니다.
+
+예:
+
+- `strcpy`
+- `sprintf`
+- `memcpy`
+- `system`
+- `popen`
+- `exec*`
+
+ripgrep 결과 자체를 취약점으로 판단하지 않습니다.
+
+### Semgrep
+
+프로젝트 내부의 로컬 Rule을 이용해 구조적 Static Signal을 생성합니다.
+
+사용 Rule:
+
+```text
+rules/c_security.yml
+```
+
+외부 Rule Registry에 의존하지 않습니다.
+
+### Candidate Builder
+
+동일 함수에서 여러 분석 도구가 생성한 Signal을 하나의 Candidate로 통합합니다.
+
+Candidate 기본 Key:
+
+```text
+chunk_id + category
+```
+
+예를 들어 동일 함수에서 ripgrep과 Semgrep이 모두 Memory 관련 Signal을 생성한 경우 하나의 Memory Candidate로 통합됩니다.
+
+### Risk Ranking
+
+Candidate를 LLM이 분석할 우선순위에 따라 정렬합니다.
+
+`risk_score`는 CVSS 또는 확정 취약점 Severity가 아니라:
+
+> Candidate Priority Score
+
+를 의미합니다.
+
+현재 기본 High-risk Threshold는 `7`입니다.
+
+---
+
+## 5. Candidate Category
+
+현재 다음 세 가지 분석 범주를 사용합니다.
+
+### Memory
+
+- Buffer 관련 위험
+- Memory Copy
+- 향후 Buffer Overflow / OOB / UAF 분석 Agent로 연결
+
+### Dataflow
+
+- Command Execution
+- 외부 입력 → Dangerous Sink
+- 향후 Source-to-Sink 분석 Agent로 연결
+
+### Integer / Logic
+
+- Integer / Size Arithmetic
+- Signed / Unsigned 문제
+- Overflow / Truncation 가능성
+- 향후 Integer/Logic 전문 Agent로 연결
+
+---
+
+## 6. Candidate Priority Score
+
+현재 Baseline 점수는 다음 규칙을 사용합니다.
+
+| 조건 | 점수 |
+|---|---:|
+| Semgrep Signal | +3 |
+| ripgrep Signal | +1 |
+| 두 도구가 동일 Candidate 탐지 | +2 |
+| `system` / `popen` / `exec*` | +4 |
+| `strcpy` / `sprintf` / `vsprintf` | +3 |
+| `memcpy` / `memmove` | +2 |
+| Integer / Size Arithmetic | +2 |
+
+이 점수는 실제 취약점 심각도를 의미하지 않으며, LLM 분석 순서를 결정하기 위한 사전 우선순위입니다.
+
+---
+
+## 7. 실제 레거시 코드 Dry-run
+
+`raspberrypi/userland/host_applications`를 대상으로 Baseline Pipeline을 검증했습니다.
+
+### Repository Mapping
+
+```text
+C/C++ Files       : 75
+Indexed Symbols   : 2,038
+Function Chunks   : 764
+```
+
+### Static Analysis
+
+```text
+ripgrep Signals   : 92
+Semgrep Signals   : 47
+Total Signals     : 139
+
+Candidates        : 54
+```
+
+Static Signal과 Function Chunk 간 Mapping 결과:
+
+```text
+ripgrep unmapped  : 0
+Semgrep unmapped  : 0
+```
+
+Candidate 분포:
+
+| Category | Candidates | Average Score | Max Score |
+|---|---:|---:|---:|
+| Integer / Logic | 29 | 4.10 | 8 |
+| Memory | 24 | 8.54 | 11 |
+| Dataflow | 1 | 10.00 | 10 |
+
+이 결과는 **취약점 54개가 존재한다는 의미가 아닙니다.**
+
+정적 분석 단계에서 추가 검토가 필요한 Candidate 54개를 생성했다는 의미이며, 실제 취약점 여부는 이후 Agent 및 Validator 계층에서 판단합니다.
+
+---
+
+## 8. SQLite 구조
+
+분석 상태와 Metadata는 SQLite에 저장합니다.
+
+현재 주요 Table:
+
+```text
+files
+symbols
+chunks
+signals
+candidates
+agent_runs
+findings
+```
+
+데이터 의미:
+
+```text
+files
+  ↓
+Repository 파일 정보
+
+symbols
+  ↓
+Ctags Symbol Index
+
+chunks
+  ↓
+Tree-sitter Semantic Function Chunk
+
+signals
+  ↓
+ripgrep / Semgrep Static Signal
+
+candidates
+  ↓
+LLM 검토 후보
+
+agent_runs
+  ↓
+향후 Agent 실행 기록
+
+findings
+  ↓
+향후 Validator를 통과한 결과
+```
+
+분석 대상 Source Code 본문은 DB에 저장하지 않습니다.
+
+---
+
+## 9. 설치
+
+### System Dependencies
+
+다음 도구가 필요합니다.
+
+```text
+Python 3
+Universal Ctags
+ripgrep
+SQLite3
+```
+
+Ubuntu / WSL 환경을 기준으로 개발했습니다.
+
+### Python Virtual Environment
 
 ```bash
 python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
+source .venv/bin/activate
 
+python -m pip install -r requirements.txt
+```
+
+Semgrep이 `requirements.txt`에 포함되지 않은 경우 가상환경에서 별도로 설치할 수 있습니다.
+
+```bash
+python -m pip install semgrep
+```
+
+설치 확인:
+
+```bash
+ctags --version
+rg --version
+sqlite3 --version
+semgrep --version
+```
+
+---
+
+## 10. 기본 사용법
+
+### DB 초기화
+
+```bash
 python pipeline.py init-db
-python pipeline.py index --target tests/fixtures
-python pipeline.py scan --target tests/fixtures
+```
+
+### Repository Indexing
+
+```bash
+python pipeline.py index --target <TARGET_DIRECTORY>
+```
+
+### Static Scan
+
+```bash
+python pipeline.py scan --target <TARGET_DIRECTORY>
+```
+
+### 현재 분석 통계
+
+```bash
 python pipeline.py stats
+```
+
+### Candidate 조회
+
+```bash
 python pipeline.py candidates
+```
+
+High-risk Candidate만 조회:
+
+```bash
 python pipeline.py candidates --min-score 7
 ```
 
-`--db`를 생략하면 기존 `storage/sast.db`를 그대로 사용한다. fixture나 실제 분석 대상의 데이터를 분리하려면 모든 단계에서 같은 DB를 명시한다.
+---
+
+## 11. 대규모 Repository 분석
+
+실제 분석 데이터는 별도 DB로 분리하는 것을 권장합니다.
+
+예:
 
 ```bash
-python pipeline.py --db storage/test.db init-db
-python pipeline.py --db storage/test.db index --target tests/fixtures
-python pipeline.py --db storage/test.db scan --target tests/fixtures
-python pipeline.py --db storage/test.db stats
-python pipeline.py --db storage/test.db candidates --min-score 7
+python pipeline.py \
+  --db storage/userland.db \
+  init-db
 ```
 
-`scan`은 해당 target의 Phase 1A chunks가 이미 존재해야 하며, 없으면 실행할 index 명령을 안내한다. Semgrep은 항상 `rules/c_security.yml`만 사용하며 registry 규칙은 다운로드하거나 사용하지 않는다.
+```bash
+python pipeline.py \
+  --db storage/userland.db \
+  index \
+  --target target/userland
+```
 
-Semgrep target에는 두 모드가 있다. 기본 `explicit` 모드는 fixture처럼 작은 입력의 `.c`, `.cc`, `.cpp`, `.cxx` 파일을 직접 전달해 상위 저장소의 ignore 설정과 무관하게 재현한다. `repository` 모드는 큰 저장소에서 파일 수천 개를 명령행에 나열하지 않고 디렉터리 하나를 전달하며, 같은 네 확장자를 `--include`로 제한한다. `target/`이 이 저장소에서 ignore된 상황도 처리하도록 repository 모드에서는 `--no-git-ignore`를 사용한다. 이 옵션들은 설치된 Semgrep 1.172.0의 `semgrep scan --help`에서 확인했다.
+```bash
+python pipeline.py \
+  --db storage/userland.db \
+  scan \
+  --target target/userland \
+  --semgrep-target-mode repository
+```
 
-## userland 분석 절차(향후 실행)
+```bash
+python pipeline.py \
+  --db storage/userland.db \
+  stats
+```
 
-실제 저장소는 향후 `target/userland`에 clone하되 bob-sast Git에는 포함하지 않는다. 분석 전에 checkout을 고정하고 아래 명령으로 commit 값을 분석 기록에 남긴다.
+```bash
+python pipeline.py \
+  --db storage/userland.db \
+  candidates \
+  --min-score 7
+```
+
+분석 대상이 Git Repository인 경우 재현성을 위해 분석 시점의 Commit Hash를 기록하는 것을 권장합니다.
 
 ```bash
 git -C target/userland rev-parse HEAD
 ```
 
-부분 dry-run은 선택한 하위 디렉터리를 `--target`에 동일하게 사용하고 `storage/userland-dryrun.db`에 저장한다. 전체 분석은 다음 순서다(현재 Phase 1C 준비에서는 실행하지 않는다).
+---
+
+## 12. Semgrep Target Mode
+
+두 가지 Target Mode를 지원합니다.
+
+### explicit
+
+작은 테스트 및 Fixture 분석용입니다.
+
+C/C++ 파일을 직접 Semgrep에 전달합니다.
+
+### repository
+
+대규모 Repository 분석용입니다.
 
 ```bash
-python pipeline.py --db storage/userland.db init-db
-python pipeline.py --db storage/userland.db index --target target/userland
-python pipeline.py --db storage/userland.db scan --target target/userland --semgrep-target-mode repository
-python pipeline.py --db storage/userland.db stats
-python pipeline.py --db storage/userland.db candidates --min-score 7
+--semgrep-target-mode repository
 ```
 
-dry-run에서는 위 명령의 DB를 `storage/userland-dryrun.db`로, target을 선택한 `target/userland/...` 하위 디렉터리로 바꾼다. 한 분석 실행 안에서는 반드시 같은 `--db` 값을 유지한다.
+디렉터리를 Target으로 전달하고 C/C++ 확장자만 분석합니다.
 
-## 경로 정규화
+---
 
-Phase 1A의 `files.path`와 두 scanner 결과를 모두 `Path.expanduser().resolve()`로 만든 canonical 절대경로로 정규화한다. Semgrep이 상대경로를 반환하면 실행 작업 디렉터리를 기준으로 절대경로화한다. 그 뒤 `chunks.start_line <= hit_line <= chunks.end_line`을 만족하는 chunk 중 범위가 가장 좁은 것을 선택한다.
+## 13. 테스트
 
-## 주요 구조
+```bash
+python -m pytest -q
+```
+
+현재 Baseline의 주요 검증 항목:
+
+- SQLite 초기화
+- Ctags Symbol Indexing
+- Tree-sitter Semantic Chunking
+- 반복 Index 멱등성
+- ripgrep Signal 생성
+- Semgrep Local Rule
+- Signal → Chunk Mapping
+- Candidate Grouping
+- Risk Ranking
+- 별도 DB 선택
+- 대규모 Repository Target Mode
+
+---
+
+## 14. 프로젝트 구조
 
 ```text
-src/indexer/                 Ctags 및 Tree-sitter repository mapping
-src/analyzers/               ripgrep/Semgrep signal generator
-src/candidate/               candidate grouping 및 deterministic ranking
-rules/c_security.yml         유일하게 사용하는 로컬 Semgrep 규칙
-tests/fixtures/sast_sample.c 정적 분석 전용 입력(실행하지 않음)
-schema.sql                   migration-safe 테이블 및 인덱스
-pipeline.py                  index/scan/stats/candidates CLI
+.
+├── pipeline.py
+├── schema.sql
+├── requirements.txt
+│
+├── rules/
+│   └── c_security.yml
+│
+├── src/
+│   ├── db.py
+│   ├── source_files.py
+│   │
+│   ├── indexer/
+│   │   ├── ctags_indexer.py
+│   │   └── tree_sitter_chunker.py
+│   │
+│   ├── analyzers/
+│   │   ├── ripgrep_scanner.py
+│   │   └── semgrep_scanner.py
+│   │
+│   └── candidate/
+│       ├── builder.py
+│       └── ranker.py
+│
+├── tests/
+│   └── fixtures/
+│
+├── storage/
+└── output/
 ```
 
-소스 본문은 DB에 저장하지 않는다. `agent_runs`와 `findings`는 Phase 1B 후에도 0이어야 한다.
+---
 
-## C/C++ 파일 정책
+## 15. 향후 개발 계획
 
-현재 Phase 1 인덱싱과 signal scan의 공통 범위는 `.c`, `.cc`, `.cpp`, `.cxx`다. 이 목록은 `src/source_files.py` 한 곳에서 관리하며 Ctags, Tree-sitter, ripgrep, Semgrep이 공유한다. 헤더는 현재 독립 분석 대상에 포함하지 않는다.
+다음 기능을 순차적으로 추가할 예정입니다.
+
+- Repository / Token Reduction Metrics
+- 3-Batch Planner
+- Risk-aware / Token-balanced Batch 구성
+- Candidate Context Builder
+- Agent Router
+- Memory Safety Agent
+- Dataflow Agent
+- Integer / Logic Agent
+- Validator
+- Agent 결과 Cache
+- Token Ledger
+- 분석 Report 자동 생성
+
+최종적으로는 다음 구조를 목표로 합니다.
+
+```text
+Static Tools Discover
+        ↓
+Candidate Builder Reduces
+        ↓
+Context Builder Controls
+        ↓
+Specialist Agents Analyze
+        ↓
+Validator Confirms
+```
+
+---
+
+## 주의
+
+본 프로젝트의 Static Signal 및 Candidate는 취약점 확정 결과가 아닙니다.
+
+실제 취약점 여부는 코드 Context, 입력 제어 가능성, 경계 검사, Sanitization, 호출 관계 등을 추가로 분석한 후 판단해야 합니다.
