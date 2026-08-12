@@ -388,6 +388,49 @@ High-risk Candidate만 조회:
 python pipeline.py candidates --min-score 7
 ```
 
+### Repository / Token Reduction Metrics
+
+대규모 저장소의 모든 함수를 LLM 입력으로 전달하지 않고 정적 분석 Candidate만 선별했을 때의 입력 범위 감소 효과를 측정합니다. Candidate 개수만으로는 함수별 크기 차이를 알 수 없으므로 Chunk Reduction과 Estimated Token Reduction을 함께 제공합니다.
+
+- Chunk Reduction은 전체 함수 Chunk 중 선별 대상에서 제외된 Chunk의 비율입니다.
+- Estimated Token Reduction은 `chunks.token_estimate` 합계를 기준으로 선별 대상에서 제외된 예상 입력량의 비율입니다.
+- `token_estimate`는 실제 LLM tokenizer가 측정한 사용량이 아니라 Semantic Chunk 크기를 비교하기 위한 근사치입니다. 따라서 결과는 **예상 토큰** 또는 **Estimated Tokens**로 해석해야 합니다.
+- Candidate Key는 `chunk_id + category`이므로 한 함수에 여러 Category Candidate가 생길 수 있습니다. Metrics는 `DISTINCT chunk_id`로 Chunk를 먼저 고유화하여 같은 함수의 예상 토큰을 한 번만 합산합니다. High-risk 집합에도 같은 방식을 적용합니다.
+
+기본 High-risk 기준은 Ranker와 동일한 `7`입니다.
+
+```bash
+python pipeline.py --db <DB_PATH> metrics
+python pipeline.py --db <DB_PATH> metrics --min-score 7
+```
+
+선택적으로 CLI와 동일한 핵심 값을 JSON에 저장할 수 있습니다. `--json`을 생략하면 파일을 생성하지 않습니다.
+
+```bash
+python pipeline.py \
+  --db storage/userland-host-dryrun.db \
+  metrics \
+  --json output/metrics.json
+```
+
+Reduction Ratio 공식은 다음과 같습니다. 분모가 0인 빈 DB에서는 감소율을 `0`으로 처리합니다.
+
+```text
+Candidate Chunk Reduction Ratio
+  = 1 - (unique_candidate_chunks / total_function_chunks)
+
+High-risk Chunk Reduction Ratio
+  = 1 - (unique_high_risk_chunks / total_function_chunks)
+
+Candidate Estimated Token Reduction Ratio
+  = 1 - (candidate_unique_chunk_token_estimate / total_chunk_estimated_tokens)
+
+High-risk Estimated Token Reduction Ratio
+  = 1 - (high_risk_unique_chunk_token_estimate / total_chunk_estimated_tokens)
+```
+
+예를 들어 결과가 95%라면 "현재 `token_estimate` 기준 예상 LLM 입력량이 약 95% 감소한다"는 의미이며 실제 LLM Token 사용량을 확정하는 값은 아닙니다. 향후 실제 실행 단계에서 `actual input_tokens`와 비교하여 근사치의 정확도를 검증할 계획입니다.
+
 ---
 
 ## 11. 대규모 Repository 분석
@@ -522,7 +565,6 @@ python -m pytest -q
 
 다음 기능을 순차적으로 추가할 예정입니다.
 
-- Repository / Token Reduction Metrics
 - 3-Batch Planner
 - Risk-aware / Token-balanced Batch 구성
 - Candidate Context Builder

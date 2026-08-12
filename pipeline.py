@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
+import sqlite3
 
 from src.db import get_connection, init_db
 from src.indexer.ctags_indexer import index_repository
@@ -32,11 +34,34 @@ def main(argv: list[str] | None = None) -> int:
     )
     candidates_parser = commands.add_parser("candidates", help="show ranked candidates")
     candidates_parser.add_argument("--min-score", type=float, default=0, help=f"minimum priority score (high-risk default is {HIGH_RISK_THRESHOLD})")
+    metrics_parser = commands.add_parser("metrics", help="show repository/token reduction metrics")
+    metrics_parser.add_argument("--min-score", type=float, default=HIGH_RISK_THRESHOLD, help=f"high-risk minimum score (default: {HIGH_RISK_THRESHOLD})")
+    metrics_parser.add_argument("--json", type=Path, metavar="PATH", help="write the same metrics to a JSON file")
     args = parser.parse_args(argv)
     db_path = args.db
 
     if args.command == "init-db":
         print(f"[DB] initialized: {init_db(db_path)}")
+        return 0
+
+    if args.command == "metrics":
+        from src.metrics import collect_repository_metrics
+
+        path = Path(db_path).expanduser().resolve() if db_path else Path("storage/sast.db").resolve()
+        if not path.is_file():
+            raise SystemExit(f"[METRICS] database not found: {path}")
+        # URI read-only mode prevents metrics from creating or changing DB rows.
+        with sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True) as connection:
+            connection.row_factory = sqlite3.Row
+            metrics = collect_repository_metrics(connection, args.min_score)
+        _print_metrics(metrics)
+        if args.json:
+            output_path = args.json.expanduser().resolve()
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            output_path.write_text(
+                json.dumps(metrics, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+            )
+            print(f"\n[METRICS] JSON: {output_path}")
         return 0
 
     init_db(db_path)
@@ -110,6 +135,41 @@ def main(argv: list[str] | None = None) -> int:
             count = connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
             print(f"[STATS] {table}: {count}")
     return 0
+
+
+def _print_metrics(metrics: dict) -> None:
+    repository = metrics["repository"]
+    static = metrics["static_analysis"]
+    categories = metrics["candidate_category"]
+    reduction = metrics["reduction"]
+    total_tokens = metrics["token_estimate"]["total_chunk_estimated_tokens"]
+
+    print("[METRICS] Repository")
+    print(f"files: {repository['files']}")
+    print(f"symbols: {repository['symbols']}")
+    print(f"function_chunks: {repository['function_chunks']}")
+    print("\n[METRICS] Static Filtering")
+    print(f"signals: {static['signals']}")
+    print(f"candidates: {static['candidates']}")
+    print(f"unique_candidate_chunks: {static['unique_candidate_chunks']}")
+    print(f"high_risk_candidates: {static['high_risk_candidates']}")
+    print(f"unique_high_risk_chunks: {static['unique_high_risk_chunks']}")
+    print(f"high_risk_min_score: {metrics['min_score']:g}")
+    print("\n[METRICS] Candidate Category")
+    for category, values in categories.items():
+        print(
+            f"{category}: candidate_count={values['candidate_count']} "
+            f"high_risk_count={values['high_risk_count']}"
+        )
+    print("\n[METRICS] Estimated Tokens")
+    print(f"all_chunks: {total_tokens}")
+    print(f"candidate_chunks: {reduction['candidate_token_estimate']}")
+    print(f"high_risk_chunks: {reduction['high_risk_token_estimate']}")
+    print("\n[METRICS] Reduction")
+    print(f"candidate_chunk_reduction: {reduction['candidate_chunk_reduction_ratio']:.2%}")
+    print(f"high_risk_chunk_reduction: {reduction['high_risk_chunk_reduction_ratio']:.2%}")
+    print(f"candidate_estimated_token_reduction: {reduction['candidate_token_reduction_ratio']:.2%}")
+    print(f"high_risk_estimated_token_reduction: {reduction['high_risk_token_reduction_ratio']:.2%}")
 
 
 if __name__ == "__main__":
