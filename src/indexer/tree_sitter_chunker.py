@@ -12,7 +12,8 @@ from tree_sitter import Language, Parser
 import tree_sitter_c
 import tree_sitter_cpp
 
-SUPPORTED_SUFFIXES = {".c", ".cc", ".cpp", ".cxx"}
+from src.source_files import iter_source_files
+
 TOKEN_PATTERN = re.compile(rb"[A-Za-z_]\w*|\d+(?:\.\d+)?|[^\s\w]")
 
 
@@ -64,9 +65,7 @@ def chunk_repository(connection: Connection, target: str | Path) -> dict[str, in
     root = Path(target).expanduser().resolve()
     created = 0
     error_files = 0
-    for path in sorted(root.rglob("*")):
-        if not path.is_file() or path.suffix.lower() not in SUPPORTED_SUFFIXES:
-            continue
+    for path in iter_source_files(root):
         resolved = path.resolve()
         file_row = connection.execute("SELECT id FROM files WHERE path=?", (str(resolved),)).fetchone()
         if not file_row:

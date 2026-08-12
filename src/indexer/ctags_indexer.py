@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 from sqlite3 import Connection
 
-SUPPORTED_SUFFIXES = {".c": "C", ".cc": "C++", ".cpp": "C++", ".cxx": "C++"}
+from src.source_files import C_CPP_LANGUAGES, iter_source_files
 
 
 def ensure_ctags_json() -> None:
@@ -25,7 +25,7 @@ def ensure_ctags_json() -> None:
 
 def _upsert_file(connection: Connection, path: Path) -> int:
     data = path.read_bytes()
-    language = SUPPORTED_SUFFIXES[path.suffix.lower()]
+    language = C_CPP_LANGUAGES[path.suffix.lower()]
     connection.execute(
         """INSERT INTO files(path, language, size_bytes, sha256)
            VALUES (?, ?, ?, ?)
@@ -45,11 +45,7 @@ def index_repository(connection: Connection, target: str | Path) -> dict[str, in
     if not root.is_dir():
         raise ValueError(f"Index target is not a directory: {root}")
 
-    source_files = sorted(
-        path.resolve()
-        for path in root.rglob("*")
-        if path.is_file() and path.suffix.lower() in SUPPORTED_SUFFIXES
-    )
+    source_files = list(iter_source_files(root))
     file_ids = {path: _upsert_file(connection, path) for path in source_files}
     if not source_files:
         connection.commit()

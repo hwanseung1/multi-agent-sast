@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from sqlite3 import Connection
 
+from src.source_files import C_CPP_SUFFIXES
+
 
 @dataclass(frozen=True)
 class Rule:
@@ -48,9 +50,10 @@ def scan(connection: Connection, target: str | Path) -> dict[str, int]:
     if not root.is_dir():
         raise ValueError(f"Scan target is not a directory: {root}")
     inserted = hits = unmapped = 0
+    source_glob = "*.{" + ",".join(suffix.removeprefix(".") for suffix in C_CPP_SUFFIXES) + "}"
     for rule in RULES:
         result = subprocess.run(
-            ["rg", "--json", "--line-number", "--glob", "*.{c,cc,cpp,cxx,h,hpp}", rule.pattern, str(root)],
+            ["rg", "--json", "--line-number", "--glob", source_glob, rule.pattern, str(root)],
             capture_output=True, text=True, check=False,
         )
         if result.returncode not in (0, 1):
