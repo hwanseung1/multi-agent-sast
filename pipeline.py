@@ -37,6 +37,9 @@ def main(argv: list[str] | None = None) -> int:
     metrics_parser = commands.add_parser("metrics", help="show repository/token reduction metrics")
     metrics_parser.add_argument("--min-score", type=float, default=HIGH_RISK_THRESHOLD, help=f"high-risk minimum score (default: {HIGH_RISK_THRESHOLD})")
     metrics_parser.add_argument("--json", type=Path, metavar="PATH", help="write the same metrics to a JSON file")
+    batches_parser = commands.add_parser("batches", help="plan three token-balanced high-risk batches")
+    batches_parser.add_argument("--min-score", type=float, default=HIGH_RISK_THRESHOLD, help=f"high-risk minimum score (default: {HIGH_RISK_THRESHOLD})")
+    batches_parser.add_argument("--json", type=Path, metavar="PATH", help="write the batch plan to a JSON file")
     args = parser.parse_args(argv)
     db_path = args.db
 
@@ -62,6 +65,26 @@ def main(argv: list[str] | None = None) -> int:
                 json.dumps(metrics, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
             )
             print(f"\n[METRICS] JSON: {output_path}")
+        return 0
+
+    if args.command == "batches":
+        from src.batching import build_batch_plan
+
+        path = Path(db_path).expanduser().resolve() if db_path else Path("storage/sast.db").resolve()
+        if not path.is_file():
+            raise SystemExit(f"[BATCH] database not found: {path}")
+        # Read-only URI mode makes planning safe for existing analysis databases.
+        with sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True) as connection:
+            connection.row_factory = sqlite3.Row
+            plan = build_batch_plan(connection, args.min_score)
+        _print_batches(plan)
+        if args.json:
+            output_path = args.json.expanduser().resolve()
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            output_path.write_text(
+                json.dumps(plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+            )
+            print(f"\n[BATCH] JSON: {output_path}")
         return 0
 
     init_db(db_path)
@@ -170,6 +193,28 @@ def _print_metrics(metrics: dict) -> None:
     print(f"high_risk_chunk_reduction: {reduction['high_risk_chunk_reduction_ratio']:.2%}")
     print(f"candidate_estimated_token_reduction: {reduction['candidate_token_reduction_ratio']:.2%}")
     print(f"high_risk_estimated_token_reduction: {reduction['high_risk_token_reduction_ratio']:.2%}")
+
+
+def _print_batches(plan: dict) -> None:
+    summary = plan["summary"]
+    print("[BATCH] Input")
+    print(f"high_risk_candidates: {summary['total_high_risk_candidates']}")
+    print(f"unique_chunks: {summary['total_unique_high_risk_chunks']}")
+    print(f"estimated_tokens: {summary['total_estimated_tokens']}")
+    for batch in plan["batches"]:
+        print(f"\n[BATCH {batch['batch_id']}]")
+        print(f"chunks: {batch['unique_chunks']}")
+        print(f"candidates: {batch['candidate_count']}")
+        print(f"estimated_tokens: {batch['estimated_tokens']}")
+        for category, count in batch["category_counts"].items():
+            print(f"{category}: {count}")
+        print(f"max_risk_score: {batch['max_risk_score']:g}")
+        print(f"average_risk_score: {batch['average_risk_score']:.2f}")
+    print("\n[BATCH] Balance")
+    print(f"min_tokens: {summary['min_batch_tokens']}")
+    print(f"max_tokens: {summary['max_batch_tokens']}")
+    print(f"spread: {summary['token_spread']}")
+    print(f"imbalance_ratio: {summary['token_imbalance_ratio']:.4f}")
 
 
 if __name__ == "__main__":

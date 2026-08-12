@@ -4,7 +4,7 @@
 
 전체 소스코드를 LLM에 직접 전달하는 방식 대신, 기존 정적 분석 도구와 함수 단위 코드 분할을 이용해 분석 후보를 먼저 축소하고, 이후 고우선순위 후보만 전문 LLM Agent가 분석하도록 하는 구조를 목표로 합니다.
 
-현재 버전은 **정적 후보 생성 및 우선순위화 Baseline**까지 구현되어 있습니다.
+현재 버전은 **정적 후보 생성 및 우선순위화 Baseline과 3-Batch Planner**까지 구현되어 있습니다.
 
 ---
 
@@ -84,7 +84,7 @@ Agent       Agent          Agent
 ──────────────────────────
 ```
 
-현재는 **High-risk Candidate 생성까지 구현**되어 있으며 Multi-Agent 및 Validator 계층은 이후 추가할 예정입니다.
+현재는 **High-risk Candidate 생성과 3-Batch 구성까지 구현**되어 있으며 Multi-Agent 및 Validator 계층은 이후 추가할 예정입니다.
 
 ---
 
@@ -503,7 +503,46 @@ C/C++ 파일을 직접 Semgrep에 전달합니다.
 
 ---
 
-## 13. 테스트
+## 13. Risk-aware / Token-balanced 3-Batch Planner
+
+High-risk Candidate(`risk_score >= 7`)를 후속 분석용 Batch 세 개로 구성합니다. Candidate의 기본 키는 `chunk_id + category`이므로 같은 함수가 여러 Category Candidate를 가질 수 있습니다. Candidate를 그대로 나누면 동일 함수 Source가 여러 Batch에 중복 입력될 수 있어, Planner는 **Unique Function Chunk**를 Batch Unit으로 사용합니다.
+
+각 Unit에는 `chunk_id`, `candidate_ids`, `categories`, `max_risk_score`, `token_estimate`, 파일·심볼·라인 Metadata가 포함됩니다. Chunk Source 본문은 JSON에 저장하지 않습니다. 향후 Context Builder가 실제 분석 시점에 원본 Repository에서 한 번 읽어 여러 전문 분석 흐름이 재사용하도록 하기 위함입니다.
+
+배치 순서는 다음과 같이 결정됩니다.
+
+1. `max_risk_score` 내림차순
+2. `token_estimate` 내림차순
+3. `chunk_id` 오름차순
+
+정렬된 Unit을 차례대로 현재 Estimated Token 합이 가장 작은 Batch에 넣습니다. Token 합이 같으면 작은 `batch_id`를 선택하므로 결과는 결정적입니다. 기본 Batch 수가 정확히 3개인 이유는 현재 과제의 분석 코드 Batch 요구사항에 맞추기 위해서이며, 내부 Planner는 향후 확장을 위해 Batch 수 인자를 받을 수 있습니다.
+
+균형 지표는 다음 공식을 사용합니다.
+
+```text
+token_spread = max_batch_tokens - min_batch_tokens
+token_imbalance_ratio = token_spread / average_batch_tokens
+```
+
+평균 Token이 0이면 `token_imbalance_ratio`는 0입니다. 모든 Token 값은 실제 LLM 사용량이 아니라 Chunk 생성 단계의 **Estimated Token**입니다. Batch별 평균 Risk는 각 Unique Chunk의 `max_risk_score` 평균입니다.
+
+기본 실행과 JSON 저장 방법:
+
+```bash
+python pipeline.py --db storage/userland-host-dryrun.db batches
+
+python pipeline.py \
+  --db storage/userland-host-dryrun.db \
+  batches \
+  --min-score 7 \
+  --json output/batches.json
+```
+
+JSON은 최상위 `summary`, `batches`, `items`를 제공하며 DB에는 Batch 결과를 저장하지 않습니다. 이 Metadata는 다음 단계의 Context Builder가 Source를 준비하고, 이후 Agent Router가 Category별 분석 경로로 연결할 때 재사용할 수 있습니다.
+
+---
+
+## 14. 테스트
 
 ```bash
 python -m pytest -q
@@ -525,7 +564,7 @@ python -m pytest -q
 
 ---
 
-## 14. 프로젝트 구조
+## 15. 프로젝트 구조
 
 ```text
 .
@@ -548,9 +587,12 @@ python -m pytest -q
 │   │   ├── ripgrep_scanner.py
 │   │   └── semgrep_scanner.py
 │   │
-│   └── candidate/
-│       ├── builder.py
-│       └── ranker.py
+│   ├── candidate/
+│   │   ├── builder.py
+│   │   └── ranker.py
+│   │
+│   └── batching/
+│       └── planner.py
 │
 ├── tests/
 │   └── fixtures/
@@ -561,12 +603,10 @@ python -m pytest -q
 
 ---
 
-## 15. 향후 개발 계획
+## 16. 향후 개발 계획
 
 다음 기능을 순차적으로 추가할 예정입니다.
 
-- 3-Batch Planner
-- Risk-aware / Token-balanced Batch 구성
 - Candidate Context Builder
 - Agent Router
 - Memory Safety Agent
