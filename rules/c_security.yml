@@ -1,0 +1,41 @@
+rules:
+  - id: c-strcpy-use
+    message: strcpy use requires later memory-safety analysis
+    severity: WARNING
+    languages: [c, cpp]
+    metadata: {category: memory}
+    pattern: strcpy(...)
+  - id: c-sprintf-use
+    message: sprintf use requires later memory-safety analysis
+    severity: WARNING
+    languages: [c, cpp]
+    metadata: {category: memory}
+    pattern: sprintf(...)
+  - id: c-memcpy-use
+    message: memcpy use requires later bounds analysis
+    severity: INFO
+    languages: [c, cpp]
+    metadata: {category: memory}
+    pattern: memcpy(...)
+  - id: c-system-use
+    message: system use requires later dataflow analysis
+    severity: WARNING
+    languages: [c, cpp]
+    metadata: {category: dataflow}
+    pattern: system(...)
+  - id: c-popen-use
+    message: popen use requires later dataflow analysis
+    severity: WARNING
+    languages: [c, cpp]
+    metadata: {category: dataflow}
+    pattern: popen(...)
+  - id: c-allocation-multiplication
+    message: allocation size arithmetic requires later integer analysis
+    severity: INFO
+    languages: [c, cpp]
+    metadata: {category: integer_logic}
+    patterns:
+      - pattern-either:
+          - pattern: malloc($A * $B)
+          - pattern: calloc($A * $B, ...)
+          - pattern: realloc($P, $A * $B)

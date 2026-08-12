@@ -21,7 +21,7 @@ def get_connection(db_path: str | Path | None = None) -> sqlite3.Connection:
 
 
 def init_db(db_path: str | Path | None = None) -> Path:
-    """Create all Phase 1A tables without deleting existing data."""
+    """Create all Phase 1A/1B tables without deleting existing data."""
     path = Path(db_path).expanduser().resolve() if db_path else DEFAULT_DB_PATH
     with get_connection(path) as connection:
         connection.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))

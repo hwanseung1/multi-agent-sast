@@ -24,12 +24,12 @@ def test_fixture_indexing_is_semantic_and_idempotent(tmp_path):
             for table in ("files", "symbols", "chunks")
         )
         assert first == second
-        assert first[0] == 2
-        assert first[1] >= 6
-        assert first[2] == 6
+        assert first[0] == 3
+        assert first[1] >= 10
+        assert first[2] == 10
         assert connection.execute(
             "SELECT COUNT(*) FROM chunks WHERE symbol_id IS NOT NULL"
-        ).fetchone()[0] == 6
+        ).fetchone()[0] == 10
         assert connection.execute(
             "SELECT MIN(token_estimate) FROM chunks"
         ).fetchone()[0] > 0
